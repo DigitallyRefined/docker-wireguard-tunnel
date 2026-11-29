@@ -33,7 +33,7 @@ SaveConfig = false
 PublicKey = $server_public
 Endpoint = $DOMAIN:$wireguard_port
 AllowedIPs = 10.0.0.254/32
-PersistentKeepalive = 25
+PersistentKeepalive = 10
 EOF
 
       cat >>/etc/wireguard/wg0.conf <<EOF
@@ -46,10 +46,30 @@ EOF
   fi
 fi
 
-cp /etc/rinetd.conf.ori /etc/rinetd.conf
+mkdir -p /etc/haproxy
+
+cat >/etc/haproxy/haproxy.cfg <<HAPROXYCFG
+global
+    log stdout format raw local0
+    maxconn ${HAPROXY_MAXCONN:-512}
+    user haproxy
+    group haproxy
+
+defaults
+    mode tcp
+    log global
+    option tcplog
+    timeout connect 5s
+    timeout client  1h
+    timeout server  1h
+    timeout tunnel  24h
+
+HAPROXYCFG
 
 IFS=',' read -ra SERVICE <<<"$SERVICES"
 for serv in "${SERVICE[@]}"; do
+  [ -z "$serv" ] && continue
+
   service_parts=(${serv//\:/ })
   peer_number=${service_parts[0]//[a-z]/}
   service_hostname=${service_parts[1]}
@@ -57,23 +77,44 @@ for serv in "${SERVICE[@]}"; do
   expose_port_as=${service_parts[3]}
 
   if [[ ${DOMAIN} && ${PEERS} ]]; then
-    echo "0.0.0.0 $expose_port_as 10.0.0.$peer_number $expose_port_as" >>/etc/rinetd.conf
-    echo "0.0.0.0 $expose_port_as/udp 10.0.0.$peer_number $expose_port_as/udp" >>/etc/rinetd.conf
+    target_host="10.0.0.$peer_number"
+    target_port="$expose_port_as"
   else
-    echo "0.0.0.0 $expose_port_as $service_hostname $container_port" >>/etc/rinetd.conf
-    echo "0.0.0.0 $expose_port_as/udp $service_hostname $container_port/udp" >>/etc/rinetd.conf
+    target_host="$service_hostname"
+    target_port="$container_port"
   fi
+
+  cat >>/etc/haproxy/haproxy.cfg <<HAPROXYSRV
+frontend svc_${expose_port_as}
+    bind :${expose_port_as}
+    default_backend svc_${expose_port_as}_back
+
+backend svc_${expose_port_as}_back
+    server ${service_parts[0]} ${target_host}:${target_port} check inter 10s fall 5 rise 1 init-state fully-up
+HAPROXYSRV
 done
 
-echo "$(date): Starting Internet redirection server"
-rinetd
+if ! haproxy -c -f /etc/haproxy/haproxy.cfg; then
+  echo "$(date): Invalid HAProxy configuration, aborting"
+  exit 1
+fi
 
 echo "$(date): Starting Wireguard"
-wg-quick up wg0
+# Run wg-quick through bash explicitly instead of relying on its #! shebang.
+# On hosts with Ubuntu's apparmor_restrict_unprivileged_userns=1 and rootless
+# Docker, executing the script directly makes later execve() calls (readlink,
+# etc.) fail with EACCES, which crash-loops the container.
+WG_QUICK="$(command -v wg-quick)"
+bash "$WG_QUICK" up wg0
+
+echo "$(date): Starting HAProxy"
+haproxy -W -db -f /etc/haproxy/haproxy.cfg &
+haproxy_pid=$!
 
 finish() {
   echo "$(date): Shutting down Wireguard"
-  timeout 5 wg-quick down wg0
+  kill "$haproxy_pid" 2>/dev/null
+  timeout 5 bash "$WG_QUICK" down wg0
 
   exit 0
 }
@@ -86,5 +127,11 @@ while :; do
   if [ $(timeout 5 wg | wc -l) == 0 ]; then
     exit 1
   fi
+
+  if ! kill -0 "$haproxy_pid" 2>/dev/null; then
+    echo "$(date): HAProxy exited unexpectedly, restarting container"
+    exit 1
+  fi
+
   sleep 10
 done
