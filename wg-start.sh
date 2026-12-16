@@ -54,6 +54,7 @@ global
     maxconn ${HAPROXY_MAXCONN:-512}
     user haproxy
     group haproxy
+    chroot /
 
 defaults
     mode tcp
@@ -65,6 +66,15 @@ defaults
     timeout tunnel  24h
 
 HAPROXYCFG
+
+cat >>/etc/haproxy/haproxy.cfg <<'HAPROXYRESOLVER'
+resolvers container_dns
+    parse-resolv-conf
+    hold valid 10s
+    timeout resolve 1s
+    timeout retry 1s
+
+HAPROXYRESOLVER
 
 IFS=',' read -ra SERVICE <<<"$SERVICES"
 for serv in "${SERVICE[@]}"; do
@@ -90,8 +100,17 @@ frontend svc_${expose_port_as}
     default_backend svc_${expose_port_as}_back
 
 backend svc_${expose_port_as}_back
-    server ${service_parts[0]} ${target_host}:${target_port} check inter 10s fall 5 rise 1 init-state fully-up
+    server ${service_parts[0]} ${target_host}:${target_port} check inter 10s fall 5 rise 1 init-state fully-up init-addr last,libc,none resolvers container_dns
 HAPROXYSRV
+done
+
+# Compose starts containers concurrently, so give backend hostnames a moment
+# to appear in DNS before starting HAProxy.
+for host in $(awk '/^    server / { sub(/:[0-9]+$/, "", $3); print $3 }' /etc/haproxy/haproxy.cfg); do
+  for _ in $(seq "${HAPROXY_DNS_WAIT:-10}"); do
+    getent hosts "$host" >/dev/null 2>&1 && break
+    sleep 1
+  done
 done
 
 if ! haproxy -c -f /etc/haproxy/haproxy.cfg; then
